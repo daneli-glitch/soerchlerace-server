@@ -1,0 +1,8 @@
+# Render-Blueprint: Render liest diese Datei und richtet den Server automatisch ein.
+services:
+  - type: web
+    name: soerchle-race-server
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /
