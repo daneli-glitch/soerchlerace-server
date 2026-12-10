@@ -7,6 +7,13 @@ const VERSION := 2
 const MAX_PLAYERS := 6
 const AUTO_WAIT := 15.0             # offene Räume: so viele Sekunden warten, sobald 2 Fahrer da sind
 const RESULT_WAIT := 90.0           # so lange wird nach dem ersten Zieleinlauf auf die anderen gewartet
+const COUNTDOWN := 3.0              # wie im Spiel: Sekunden bis «LOS!»
+const LAP_LENGTH := 5000.0          # Streckenlänge in Metern (alle Strecken)
+const BASE_SPEED := 40.0            # Grundtempo wie im Spiel
+const BOT_SEND := 1.0 / 15.0        # KI-Positionen so oft pro Sekunde verschicken wie die Spieler
+const START_LANES := [-5.0, 5.0, -2.5, 2.5, 0.0, -7.0]   # Startaufstellung wie im Spiel
+const CAR_NAMES := ["Sörchle Gugge", "Guggizunft", "Äntebüsi", "Chüeltormschränzer", "Müüs", "Schlosshüüler"]
+const EXTRA_NAMES := ["Aare-Flitzer", "Born-Rakete", "Hauenstein-Blitz", "Trimbacher Turbo", "Dünnere-Düse", "Säli-Sprinter"]
 
 var tcp := TCPServer.new()
 var peers := {}                     # id -> {ws, room, name, car, alive}
@@ -59,6 +66,8 @@ func _process(delta: float) -> bool:
 		if r["state"] == "lobby" and r["public"] and r["auto_t"] >= 0.0 and clock >= float(r["auto_t"]):
 			_start_race(code)
 			continue
+		if r["state"] == "race":
+			_step_bots(code, delta)
 		if r["state"] == "race" and r["first_finish"] >= 0.0 and clock - float(r["first_finish"]) > RESULT_WAIT:
 			_send_results(code)
 	return false
@@ -84,6 +93,8 @@ func _player_list(code: String) -> Array:
 	for m in rooms[code]["members"]:
 		var p: Dictionary = peers[int(m)]
 		list.append({"id": int(m), "name": p["name"], "car": p["car"]})
+	for b in rooms[code].get("bots", []):
+		list.append({"id": int(b["id"]), "name": b["name"], "car": b["car"], "bot": true})
 	return list
 
 
@@ -94,6 +105,7 @@ func _lobby(code: String) -> void:
 		if r["members"].size() >= MAX_PLAYERS:
 			_start_race(code)
 			return
+		# Countdown erst ab 2 echten Fahrern; freie Plätze fahren beim Start Computer-Gegner
 		if r["members"].size() >= 2 and r["auto_t"] < 0.0:
 			r["auto_t"] = clock + AUTO_WAIT
 		elif r["members"].size() < 2:
@@ -111,6 +123,8 @@ func _start_race(code: String) -> void:
 	r["results"] = {}
 	r["first_finish"] = -1.0
 	r["auto_t"] = -1.0
+	r["race_t0"] = clock + COUNTDOWN
+	_add_bots(code)
 	_room_send(code, {"t": "start", "track": r["track"], "players": _player_list(code)})
 
 
@@ -163,11 +177,13 @@ func _handle(id: int, msg: Dictionary) -> void:
 				_lobby(code)
 	elif t == "start":
 		var code: String = p["room"]
+		# privater Raum: Start ab 2 echten Fahrern, die freien Plätze fährt die KI
 		if rooms.has(code) and rooms[code]["host"] == id and rooms[code]["members"].size() >= 2 and rooms[code]["state"] == "lobby" and not rooms[code]["public"]:
 			rooms[code]["track"] = clampi(int(msg.get("track", 0)), 0, 9)
 			_start_race(code)
 	elif t == "state":
 		var code: String = p["room"]
+		p["d"] = float(msg.get("d", 0.0))          # für das Gummiband der KI
 		if rooms.has(code):
 			_room_send(code, {"t": "state", "id": id, "d": msg.get("d", 0.0), "x": msg.get("x", 0.0), "sp": msg.get("sp", 0.0)}, id)
 	elif t == "finish":
@@ -178,7 +194,7 @@ func _handle(id: int, msg: Dictionary) -> void:
 			if r["first_finish"] < 0.0:
 				r["first_finish"] = clock
 			_room_send(code, {"t": "finished", "id": id, "time": float(msg.get("time", -1.0))}, id)
-			if r["results"].size() >= r["members"].size():
+			if _humans_done(r):
 				_send_results(code)
 	elif t == "leave":
 		_leave(id)
@@ -199,6 +215,12 @@ func _send_results(code: String) -> void:
 		var p: Dictionary = peers[int(m)]
 		var time := float(r["results"].get(int(m), -1.0))
 		list.append({"id": int(m), "name": p["name"], "car": p["car"], "time": time})
+	for b in r.get("bots", []):
+		var bt := float(b["fin"])
+		if bt < 0.0:
+			# noch unterwegs: Zielzeit aus Reststrecke und Tempo schätzen, damit alle 6 gewertet werden
+			bt = (clock - float(r["race_t0"])) + (LAP_LENGTH - float(b["d"])) / maxf(float(b["sp"]), 20.0)
+		list.append({"id": int(b["id"]), "name": b["name"], "car": b["car"], "time": bt, "bot": true})
 	list.sort_custom(func(a, b) -> bool:
 		var ta: float = a["time"] if a["time"] >= 0.0 else 99999.0
 		var tb: float = b["time"] if b["time"] >= 0.0 else 99999.0
@@ -224,5 +246,89 @@ func _leave(id: int) -> void:
 		r["host"] = int(r["members"][0])
 	if r["state"] == "lobby":
 		_lobby(code)
-	elif r["state"] == "race" and r["results"].size() >= r["members"].size():
+	elif r["state"] == "race" and _humans_done(r):
 		_send_results(code)
+
+
+# ---------- Computer-Gegner (KI) im Online-Rennen ----------
+func _humans_done(r: Dictionary) -> bool:
+	for m in r["members"]:
+		if not r["results"].has(int(m)):
+			return false
+	return true
+
+
+func _add_bots(code: String) -> void:
+	# freie Plätze bis 6 mit KI-Karts füllen: zuerst Autos, die kein Mensch fährt; Namen nie doppelt
+	var r: Dictionary = rooms[code]
+	var humans: Array = r["members"]
+	var used_cars := []
+	var used_names := []
+	for m in humans:
+		used_cars.append(int(peers[int(m)]["car"]))
+		used_names.append(str(peers[int(m)]["name"]).to_lower())
+	var cars := []
+	for c in CAR_NAMES.size():
+		if not used_cars.has(c):
+			cars.append(c)
+	for c in CAR_NAMES.size():
+		if used_cars.has(c):
+			cars.append(c)                  # nur falls mehr KI als freie Autos nötig sind
+	var bots := []
+	for i in MAX_PLAYERS - humans.size():
+		var car: int = cars[i % cars.size()]
+		var bot_name: String = CAR_NAMES[car]
+		if used_names.has(bot_name.to_lower()):
+			for extra in EXTRA_NAMES:
+				if not used_names.has(extra.to_lower()):
+					bot_name = extra
+					break
+		used_names.append(bot_name.to_lower())
+		var lane: float = START_LANES[(humans.size() + i) % START_LANES.size()]
+		bots.append({"id": next_id, "name": bot_name, "car": car, "d": 0.0, "sp": 0.0,
+			"x": lane, "lane": lane, "lane_t": randf_range(3.0, 8.0), "skill": randf_range(0.97, 1.10),
+			"wob_f": randf_range(0.3, 0.7), "wob_p": randf_range(0.0, 6.28), "fin": -1.0, "send_t": 0.0})
+		next_id += 1
+	r["bots"] = bots
+
+
+func _step_bots(code: String, delta: float) -> void:
+	var r: Dictionary = rooms[code]
+	var t := clock - float(r["race_t0"])        # Rennzeit seit «LOS!»
+	if t <= 0.0:
+		return
+	# Gummiband wie im Einzelspieler: weit vor allen Menschen etwas bremsen, weit dahinter aufholen
+	var lead := -1e9
+	var last := 1e9
+	for m in r["members"]:
+		var hd := float(peers[int(m)].get("d", 0.0))
+		lead = maxf(lead, hd)
+		last = minf(last, hd)
+	for b in r["bots"]:
+		if float(b["fin"]) >= 0.0 and float(b["d"]) > LAP_LENGTH + 60.0:
+			continue                                # im Ziel und ausgerollt
+		var target := BASE_SPEED * float(b["skill"]) + sin(t * float(b["wob_f"]) + float(b["wob_p"])) * 2.0
+		target *= 0.95                              # Kurven kennt der Server nicht: im Schnitt etwas langsamer
+		var d := float(b["d"])
+		if d - lead > 90.0:
+			target -= minf((d - lead - 90.0) * 0.10, 6.0)
+		elif last - d > 30.0:
+			target += minf((last - d - 30.0) * 0.20, 16.0)
+		if float(b["fin"]) >= 0.0:
+			target = 15.0                           # nach dem Ziel ausrollen
+		b["sp"] = move_toward(float(b["sp"]), target, 20.0 * delta)
+		b["d"] = d + float(b["sp"]) * delta
+		b["lane_t"] = float(b["lane_t"]) - delta    # ab und zu die Spur wechseln
+		if float(b["lane_t"]) <= 0.0:
+			b["lane"] = [-4.0, 0.0, 4.0][randi() % 3]
+			b["lane_t"] = randf_range(4.0, 9.0)
+		b["x"] = move_toward(float(b["x"]), float(b["lane"]), 3.0 * delta)
+		if float(b["fin"]) < 0.0 and float(b["d"]) >= LAP_LENGTH:
+			b["fin"] = t - (float(b["d"]) - LAP_LENGTH) / maxf(float(b["sp"]), 1.0)
+			if r["first_finish"] < 0.0:
+				r["first_finish"] = clock
+			_room_send(code, {"t": "finished", "id": int(b["id"]), "time": float(b["fin"])})
+		b["send_t"] = float(b["send_t"]) - delta
+		if float(b["send_t"]) <= 0.0:
+			b["send_t"] = BOT_SEND
+			_room_send(code, {"t": "state", "id": int(b["id"]), "d": snappedf(float(b["d"]), 0.01), "x": snappedf(float(b["x"]), 0.01), "sp": snappedf(float(b["sp"]), 0.1)})
