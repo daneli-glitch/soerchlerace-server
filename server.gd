@@ -7,6 +7,11 @@ const VERSION := 2
 const MAX_PLAYERS := 6
 const AUTO_WAIT := 15.0             # offene Räume: so viele Sekunden warten, sobald 2 Fahrer da sind
 const RESULT_WAIT := 90.0           # so lange wird nach dem ersten Zieleinlauf auf die anderen gewartet
+const TRACK_COUNT := 6              # Anzahl Strecken im Spiel
+const RESULT_SHOW := 10.0           # so lange steht die Rangliste, dann öffnet die Streckenwahl von selbst
+const VOTE_TIME := 15.0             # Sekunden zum Abstimmen
+const DRAW_SHOW := 4.5              # so lange zeigen die Geräte die Auslosung
+const LOAD_MAX := 14.0              # spätestens so lange nach der Auslosung geht es los
 const COUNTDOWN := 3.0              # wie im Spiel: Sekunden bis «LOS!»
 const LAP_LENGTH := 5000.0          # Streckenlänge in Metern (alle Strecken)
 const BASE_SPEED := 40.0            # Grundtempo wie im Spiel
@@ -70,6 +75,10 @@ func _process(delta: float) -> bool:
 			_step_bots(code, delta)
 		if r["state"] == "race" and r["first_finish"] >= 0.0 and clock - float(r["first_finish"]) > RESULT_WAIT:
 			_send_results(code)
+		elif r["state"] == "vote":
+			_step_vote(code)
+		elif r["state"] == "draw":
+			_step_draw(code)
 	return false
 
 
@@ -124,6 +133,8 @@ func _start_race(code: String) -> void:
 	r["first_finish"] = -1.0
 	r["auto_t"] = -1.0
 	r["race_t0"] = clock + COUNTDOWN
+	for m in r["members"]:
+		peers[int(m)]["d"] = 0.0            # Stand aus dem letzten Rennen vergessen
 	_add_bots(code)
 	_room_send(code, {"t": "start", "track": r["track"], "players": _player_list(code)})
 
@@ -143,6 +154,7 @@ func _handle(id: int, msg: Dictionary) -> void:
 		_leave(id)
 		p["name"] = _clean_name(msg.get("name", ""))
 		p["car"] = clampi(int(msg.get("car", 0)), 0, 5)
+		p["can_vote"] = bool(msg.get("vote", false))      # ältere Apps kennen die Streckenwahl noch nicht
 		if t == "quick":
 			# freien offenen Raum suchen (der vollste zuerst), sonst einen neuen eröffnen
 			var best := ""
@@ -196,6 +208,22 @@ func _handle(id: int, msg: Dictionary) -> void:
 			_room_send(code, {"t": "finished", "id": id, "time": float(msg.get("time", -1.0))}, id)
 			if _humans_done(r):
 				_send_results(code)
+	elif t == "weiter" or t == "vote":
+		# «WEITERFAHREN» gedrückt bzw. eine Strecke gewählt (umentscheiden ist erlaubt)
+		var code: String = p["room"]
+		if rooms.has(code) and rooms[code]["state"] == "vote":
+			var r: Dictionary = rooms[code]
+			r["ready"][id] = true
+			if t == "vote":
+				var tr := int(msg.get("track", -1))
+				if tr >= 0 and tr < TRACK_COUNT:
+					r["votes"][id] = tr
+			_send_vote(code)
+	elif t == "loaded":
+		# dieses Gerät ist bereit für das nächste Rennen
+		var code: String = p["room"]
+		if rooms.has(code) and rooms[code]["state"] == "draw":
+			rooms[code]["loaded"][id] = true
 	elif t == "leave":
 		_leave(id)
 
@@ -225,8 +253,17 @@ func _send_results(code: String) -> void:
 		var ta: float = a["time"] if a["time"] >= 0.0 else 99999.0
 		var tb: float = b["time"] if b["time"] >= 0.0 else 99999.0
 		return ta < tb)
-	_room_send(code, {"t": "results", "list": list})
-	r["state"] = "done"
+	_room_send(code, {"t": "results", "list": list, "vote_in": RESULT_SHOW})
+	# im Raum bleiben und gemeinsam die nächste Strecke wählen
+	r["state"] = "vote"
+	r["bots"] = []
+	r["votes"] = {}                     # id -> Strecke
+	r["ready"] = {}                     # id -> true: hat «WEITERFAHREN» gedrückt
+	r["vote_open"] = false
+	r["vote_t"] = clock + RESULT_SHOW
+	for m in r["members"].duplicate():
+		if not peers[int(m)].get("can_vote", false):
+			_leave(int(m))              # ältere App: sieht die Rangliste, kann aber nicht weiterfahren
 
 
 func _leave(id: int) -> void:
@@ -248,6 +285,74 @@ func _leave(id: int) -> void:
 		_lobby(code)
 	elif r["state"] == "race" and _humans_done(r):
 		_send_results(code)
+	elif r["state"] == "vote":
+		r["votes"].erase(id)
+		r["ready"].erase(id)
+		_send_vote(code)
+
+
+# ---------- Gemeinsame Streckenwahl nach dem Rennen ----------
+func _send_vote(code: String) -> void:
+	# Zwischenstand an alle: wer hat welche Strecke gewählt (-1 = noch keine)
+	var r: Dictionary = rooms[code]
+	var list := []
+	for m in r["members"]:
+		list.append({"id": int(m), "name": peers[int(m)]["name"], "track": int(r["votes"].get(int(m), -1))})
+	_room_send(code, {"t": "vote", "open": r["vote_open"], "in": maxf(0.0, float(r["vote_t"]) - clock), "votes": list})
+
+
+func _step_vote(code: String) -> void:
+	var r: Dictionary = rooms[code]
+	var n: int = r["members"].size()
+	if not r["vote_open"]:
+		# Rangliste steht noch; los geht es, sobald alle weiterfahren wollen oder die Zeit um ist
+		if r["ready"].size() < n and clock < float(r["vote_t"]):
+			return
+		r["vote_open"] = true
+		r["vote_t"] = clock + VOTE_TIME
+		if n >= 2:
+			_send_vote(code)
+	if n < 2:
+		_back_to_lobby(code)
+	elif r["votes"].size() >= n or clock >= float(r["vote_t"]):
+		_draw_track(code)
+
+
+func _draw_track(code: String) -> void:
+	# jede Stimme ist ein Los: 2 von 3 Stimmen = 2/3 Chance. Ohne Stimmen zählen alle Strecken gleich.
+	var r: Dictionary = rooms[code]
+	var pot: Array = r["votes"].values()
+	if pot.is_empty():
+		pot = range(TRACK_COUNT)
+	r["track"] = int(pot.pick_random())
+	r["state"] = "draw"
+	r["loaded"] = {}
+	r["draw_t"] = clock
+	_room_send(code, {"t": "draw", "track": r["track"], "pot": pot, "show": DRAW_SHOW})
+
+
+func _step_draw(code: String) -> void:
+	# Start, sobald alle Geräte bereit sind, damit niemand (auch keine KI) zu früh losfährt
+	var r: Dictionary = rooms[code]
+	if r["members"].size() < 2:
+		_back_to_lobby(code)
+		return
+	var all_loaded := true
+	for m in r["members"]:
+		if not r["loaded"].has(int(m)):
+			all_loaded = false
+	var since := clock - float(r["draw_t"])
+	if (all_loaded and since >= DRAW_SHOW) or since >= LOAD_MAX:
+		_start_race(code)
+
+
+func _back_to_lobby(code: String) -> void:
+	# nur noch 1 echter Spieler: wieder auf einen zweiten warten
+	var r: Dictionary = rooms[code]
+	r["state"] = "lobby"
+	r["bots"] = []
+	r["auto_t"] = -1.0
+	_lobby(code)
 
 
 # ---------- Computer-Gegner (KI) im Online-Rennen ----------
