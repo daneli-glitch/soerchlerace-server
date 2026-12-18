@@ -7,7 +7,9 @@ const VERSION := 2
 const MAX_PLAYERS := 6
 const AUTO_WAIT := 15.0             # offene Räume: so viele Sekunden warten, sobald 2 Fahrer da sind
 const RESULT_WAIT := 90.0           # so lange wird nach dem ersten Zieleinlauf auf die anderen gewartet
-const TRACK_COUNT := 6              # Anzahl Strecken im Spiel
+const TRACK_COUNT := 9              # Anzahl Strecken im Spiel
+const OLD_TRACKS := 6               # so viele kennen ältere Apps, die ihre Anzahl noch nicht melden
+const LUUS := 6                     # Nummer der Strecke «Luusmeitli – Luusbuebe»
 const RESULT_SHOW := 10.0           # so lange steht die Rangliste, dann öffnet die Streckenwahl von selbst
 const VOTE_TIME := 15.0             # Sekunden zum Abstimmen
 const DRAW_SHOW := 4.5              # so lange zeigen die Geräte die Auslosung
@@ -19,6 +21,8 @@ const BOT_SEND := 1.0 / 15.0        # KI-Positionen so oft pro Sekunde verschick
 const START_LANES := [-5.0, 5.0, -2.5, 2.5, 0.0, -7.0]   # Startaufstellung wie im Spiel
 const CAR_NAMES := ["Sörchle Gugge", "Guggizunft", "Äntebüsi", "Chüeltormschränzer", "Müüs", "Schlosshüüler"]
 const EXTRA_NAMES := ["Aare-Flitzer", "Born-Rakete", "Hauenstein-Blitz", "Trimbacher Turbo", "Dünnere-Düse", "Säli-Sprinter"]
+# feste Hindernisse auf «Luusmeitli – Luusbuebe» [Meter, Lage], gleich wie L_OBSTACLES im Spiel: die KI weicht aus
+const LUUS_OBST := [[560.0, -3.0], [1270.0, 3.0], [1400.0, -3.0], [1560.0, 3.0], [1640.0, -3.0], [1720.0, 3.0], [1800.0, -3.0], [1960.0, 0.0], [2050.0, 3.0], [2130.0, -3.0], [2210.0, 3.0], [2370.0, 0.0], [2460.0, -3.0], [2540.0, 3.0], [2620.0, -3.0], [3300.0, 3.0], [3400.0, -3.0], [3800.0, -3.0], [3900.0, 3.0], [4000.0, -3.0], [4100.0, 3.0]]
 
 var tcp := TCPServer.new()
 var peers := {}                     # id -> {ws, room, name, car, alive}
@@ -107,8 +111,24 @@ func _player_list(code: String) -> Array:
 	return list
 
 
+func _room_tracks(code: String) -> int:
+	# so viele Strecken kennen alle Apps in diesem Raum
+	var n := TRACK_COUNT
+	for m in rooms[code]["members"]:
+		n = mini(n, int(peers[int(m)].get("tracks", OLD_TRACKS)))
+	return n
+
+
+func _fit_track(code: String) -> void:
+	# kennt eine ältere App die gewählte Strecke nicht, wird eine genommen, die alle haben
+	var n := _room_tracks(code)
+	if int(rooms[code]["track"]) >= n:
+		rooms[code]["track"] = randi() % n
+
+
 func _lobby(code: String) -> void:
 	var r: Dictionary = rooms[code]
+	_fit_track(code)
 	if r["public"]:
 		# offene Räume: ab 2 Fahrern läuft der Start-Countdown, bei vollem Raum geht es sofort los
 		if r["members"].size() >= MAX_PLAYERS:
@@ -128,6 +148,7 @@ func _lobby(code: String) -> void:
 
 func _start_race(code: String) -> void:
 	var r: Dictionary = rooms[code]
+	_fit_track(code)
 	r["state"] = "race"
 	r["results"] = {}
 	r["first_finish"] = -1.0
@@ -155,6 +176,7 @@ func _handle(id: int, msg: Dictionary) -> void:
 		p["name"] = _clean_name(msg.get("name", ""))
 		p["car"] = clampi(int(msg.get("car", 0)), 0, 5)
 		p["can_vote"] = bool(msg.get("vote", false))      # ältere Apps kennen die Streckenwahl noch nicht
+		p["tracks"] = clampi(int(msg.get("tracks", OLD_TRACKS)), 1, TRACK_COUNT)
 		if t == "quick":
 			# freien offenen Raum suchen (der vollste zuerst), sonst einen neuen eröffnen
 			var best := ""
@@ -168,7 +190,7 @@ func _handle(id: int, msg: Dictionary) -> void:
 				p["room"] = best
 				_lobby(best)
 			else:
-				var code := _new_room(id, true, clampi(int(msg.get("track", 0)), 0, 9))
+				var code := _new_room(id, true, clampi(int(msg.get("track", 0)), 0, TRACK_COUNT - 1))
 				p["room"] = code
 				_lobby(code)
 		elif t == "create":
@@ -191,7 +213,7 @@ func _handle(id: int, msg: Dictionary) -> void:
 		var code: String = p["room"]
 		# privater Raum: Start ab 2 echten Fahrern, die freien Plätze fährt die KI
 		if rooms.has(code) and rooms[code]["host"] == id and rooms[code]["members"].size() >= 2 and rooms[code]["state"] == "lobby" and not rooms[code]["public"]:
-			rooms[code]["track"] = clampi(int(msg.get("track", 0)), 0, 9)
+			rooms[code]["track"] = clampi(int(msg.get("track", 0)), 0, TRACK_COUNT - 1)
 			_start_race(code)
 	elif t == "state":
 		var code: String = p["room"]
@@ -216,7 +238,7 @@ func _handle(id: int, msg: Dictionary) -> void:
 			r["ready"][id] = true
 			if t == "vote":
 				var tr := int(msg.get("track", -1))
-				if tr >= 0 and tr < TRACK_COUNT:
+				if tr >= 0 and tr < _room_tracks(code):
 					r["votes"][id] = tr
 			_send_vote(code)
 	elif t == "loaded":
@@ -298,7 +320,7 @@ func _send_vote(code: String) -> void:
 	var list := []
 	for m in r["members"]:
 		list.append({"id": int(m), "name": peers[int(m)]["name"], "track": int(r["votes"].get(int(m), -1))})
-	_room_send(code, {"t": "vote", "open": r["vote_open"], "in": maxf(0.0, float(r["vote_t"]) - clock), "votes": list})
+	_room_send(code, {"t": "vote", "open": r["vote_open"], "in": maxf(0.0, float(r["vote_t"]) - clock), "votes": list, "tracks": _room_tracks(code)})
 
 
 func _step_vote(code: String) -> void:
@@ -323,7 +345,7 @@ func _draw_track(code: String) -> void:
 	var r: Dictionary = rooms[code]
 	var pot: Array = r["votes"].values()
 	if pot.is_empty():
-		pot = range(TRACK_COUNT)
+		pot = range(_room_tracks(code))
 	r["track"] = int(pot.pick_random())
 	r["state"] = "draw"
 	r["loaded"] = {}
@@ -427,6 +449,8 @@ func _step_bots(code: String, delta: float) -> void:
 		if float(b["lane_t"]) <= 0.0:
 			b["lane"] = [-4.0, 0.0, 4.0][randi() % 3]
 			b["lane_t"] = randf_range(4.0, 9.0)
+		if int(r["track"]) == LUUS:
+			_bot_dodge(b)
 		b["x"] = move_toward(float(b["x"]), float(b["lane"]), 3.0 * delta)
 		if float(b["fin"]) < 0.0 and float(b["d"]) >= LAP_LENGTH:
 			b["fin"] = t - (float(b["d"]) - LAP_LENGTH) / maxf(float(b["sp"]), 1.0)
@@ -437,3 +461,27 @@ func _step_bots(code: String, delta: float) -> void:
 		if float(b["send_t"]) <= 0.0:
 			b["send_t"] = BOT_SEND
 			_room_send(code, {"t": "state", "id": int(b["id"]), "d": snappedf(float(b["d"]), 0.01), "x": snappedf(float(b["x"]), 0.01), "sp": snappedf(float(b["sp"]), 0.1)})
+
+
+func _bot_dodge(b: Dictionary) -> void:
+	# liegt in den nächsten 70 m etwas in der eigenen Spur, rechtzeitig auf die freie Spur wechseln
+	var blocked := []
+	for o in LUUS_OBST:
+		var ahead := float(o[0]) - float(b["d"])
+		if ahead > -3.0 and ahead < 70.0:
+			blocked.append(float(o[1]))
+	if blocked.is_empty():
+		return
+	var best := float(b["lane"])
+	var best_clear := -1.0
+	for lane in [float(b["lane"]), -4.0, 0.0, 4.0]:
+		var clear := 99.0
+		for x in blocked:
+			clear = minf(clear, absf(x - float(lane)))
+		if clear >= 2.9 and lane == float(b["lane"]):
+			return
+		if clear > best_clear:
+			best_clear = clear
+			best = lane
+	b["lane"] = best
+	b["lane_t"] = maxf(float(b["lane_t"]), 1.5)
